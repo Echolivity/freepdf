@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased — Compress PDF: much smaller files
+
+- **Changed:** photos are sized by the resolution they're drawn at, not only by pixel count: Light
+  never below 300 dpi at the drawn size, Balanced 150 dpi, Strong 100 dpi. The drawn size is read from
+  the page content, including nested form XObjects (`src/lib/pdf/placements.ts`).
+- **Added:** JPEG 2000 photos are converted to JPEG, decoded with PDF.js's OpenJPEG module served from
+  our own site (`src/lib/pdf/jpx.ts`). Browsers can't decode JPEG 2000 themselves.
+- **Changed:** images with a soft mask are compressed. The colour image is re-encoded and the
+  transparency mask kept as it is (the two are mapped independently of pixel size). Only colour-key
+  masks and alpha inside JPEG 2000 are still left untouched.
+- **Added:** identical streams (the same photo or font embedded on every page) are stored once; all
+  deflate-compressed streams are recompressed at the strongest setting when that saves 3% or more;
+  XMP metadata is compressed (except in PDF/A files, which require it unfiltered).
+- **Measured:** a 1,017 KB InDesign book with JPEG 2000 photos went from 980 KB (before) to 322 KB
+  (Balanced) and 292 KB (Strong), in the browser. Synthetic tests: photos drawn small 999 → 52 KB,
+  transparent images 13.1 MB → 437 KB, a photo repeated on five pages 1,469 → 75 KB (Balanced).
+- **Tests:** content scanning, nested placements, resolution sizing per level, duplicates, JPEG 2000,
+  lossless recompression and PDF/A metadata; transparency tests updated to the new behaviour.
+
 ## Unreleased — PDF to Word: forms, Arabic ligatures, photo grids
 
 - **Fixed:** Arabic ligatures were extracted backwards in every text-reading tool (PDF to Word, Excel,

@@ -1,6 +1,11 @@
 import { createCanvas, loadImage, ImageData } from '@napi-rs/canvas'
 import type { EncodedImage, ImageCodec } from '../../src/lib/pdf/compress'
 import { jpegComponents } from '../../src/workers/codec'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { configureJpx, decodeJpx } from '../../src/lib/pdf/jpx'
+
+configureJpx({ wasmBytes: async () => new Uint8Array(readFileSync(join(process.cwd(), 'node_modules/pdfjs-dist/wasm/openjpeg.wasm'))) })
 
 /**
  * A real JPEG encoder for Node tests (Skia via @napi-rs/canvas), mirroring the browser's OffscreenCanvas
@@ -22,6 +27,7 @@ export const nodeCodec: ImageCodec = {
     canvas.getContext('2d').drawImage(img, 0, 0, width, height)
     return { bytes: new Uint8Array(await canvas.encode('jpeg', Math.round(quality * 100))), width, height }
   },
+  decodeJpx: (bytes, comps) => decodeJpx(bytes, comps),
   async encodeRaw(pixels, w, h, comps, maxDim, quality): Promise<EncodedImage | null> {
     const rgba = new Uint8ClampedArray(w * h * 4)
     for (let i = 0, j = 0; i < w * h; i++, j += comps) {

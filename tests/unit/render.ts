@@ -17,6 +17,8 @@ export async function renderPage(bytes: Uint8Array, pageNumber: number, scale = 
     standardFontDataUrl: join(root, 'standard_fonts') + '/',
     cMapUrl: join(root, 'cmaps') + '/',
     cMapPacked: true,
+    // JPEG 2000 images need PDF.js's OpenJPEG module.
+    wasmUrl: join(root, 'wasm') + '/',
     disableWorkerRendering: true,
   } as Parameters<typeof pdfjs.getDocument>[0])
   const doc = await task.promise

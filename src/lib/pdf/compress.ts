@@ -14,6 +14,7 @@ import {
 import { deflate } from 'pako'
 import { loadPdf, saveDoc, noProgress, type NamedBytes, type ProgressFn } from './core'
 import { removeUnreachable } from './structure'
+import { imagePlacements, type Placement } from './placements'
 import { msg } from '../../i18n/core'
 export { removeUnreachable }
 
@@ -33,16 +34,19 @@ export interface EncodedImage {
 export interface ImageCodec {
   recompressJpeg(jpeg: Uint8Array, maxDim: number, quality: number): Promise<EncodedImage | null>
   encodeRaw(pixels: Uint8Array, width: number, height: number, components: 1 | 3, maxDim: number, quality: number): Promise<EncodedImage | null>
+  /** JPEG 2000 → 8-bit pixels (see jpx.ts). Without it, JPX images are left as they are. */
+  decodeJpx?(bytes: Uint8Array, comps?: 1 | 3): Promise<{ pixels: Uint8Array; width: number; height: number; comps: 1 | 3 } | null>
 }
 
-export const LEVELS: Record<CompressionLevel, { quality: number; maxDim: number; convertLossless: boolean; lossy: boolean }> = {
-  // Repacks the file (object streams, deflates uncompressed data, drops leftovers). Pixels untouched.
-  lossless: { quality: 1, maxDim: Number.POSITIVE_INFINITY, convertLossless: false, lossy: false },
-  // Lossless restructuring plus gentle re-encoding of oversized photos.
-  // All levels are lossy for photos; "light" only touches JPEG photos and never downscales below 3500px.
-  light: { quality: 0.85, maxDim: 3500, convertLossless: false, lossy: true },
-  balanced: { quality: 0.72, maxDim: 2200, convertLossless: true, lossy: true },
-  strong: { quality: 0.55, maxDim: 1500, convertLossless: true, lossy: true },
+export const LEVELS: Record<CompressionLevel, { quality: number; maxDim: number; dpi: number; convertLossless: boolean; lossy: boolean }> = {
+  // Repacks the file (object streams, re-deflates streams, drops leftovers and duplicates). Pixels untouched.
+  lossless: { quality: 1, maxDim: Number.POSITIVE_INFINITY, dpi: Number.POSITIVE_INFINITY, convertLossless: false, lossy: false },
+  // Lossless restructuring plus gentle re-encoding of photos (JPEG and JPEG 2000); never below
+  // 300 dpi at the size they're drawn, nor below 3500 px.
+  light: { quality: 0.85, maxDim: 3500, dpi: 300, convertLossless: false, lossy: true },
+  // Photos sized to 150 dpi at the size they're drawn (sharp on screen and in ordinary printing).
+  balanced: { quality: 0.72, maxDim: 2200, dpi: 150, convertLossless: true, lossy: true },
+  strong: { quality: 0.55, maxDim: 1500, dpi: 100, convertLossless: true, lossy: true },
 }
 
 /** Why an image was left exactly as it was. */
@@ -61,8 +65,10 @@ export interface CompressReport {
   images: number
   recompressed: number
   skipped: Record<SkipReason, number>
-  /** Uncompressed non-image streams that were losslessly deflated. */
+  /** Streams that were losslessly (re)compressed smaller: uncompressed data, weakly deflated data, metadata. */
   streamsDeflated: number
+  /** Identical streams (images, fonts, drawings) stored more than once, now stored once. */
+  duplicatesMerged: number
   /** Unreachable objects (leftovers of earlier edits) removed. */
   objectsRemoved: number
 }
@@ -95,7 +101,15 @@ export async function compressPdf(
   const ctx = doc.context
   onProgress(0.05, msg('prog.analysing'))
 
-  const report: CompressReport = { images: 0, recompressed: 0, skipped: emptySkips(), streamsDeflated: 0, objectsRemoved: removeUnreachable(ctx) }
+  const report: CompressReport = { images: 0, recompressed: 0, skipped: emptySkips(), streamsDeflated: 0, duplicatesMerged: 0, objectsRemoved: removeUnreachable(ctx) }
+  report.duplicatesMerged = mergeDuplicateStreams(ctx)
+  if (report.duplicatesMerged) report.objectsRemoved += removeUnreachable(ctx)
+  // How large each image is drawn, to size it by resolution rather than pixel count alone.
+  let placements = new Map<string, Placement>()
+  if (cfg.lossy) {
+    try { placements = imagePlacements(doc) } catch { /* unreadable content: fall back to pixel limits */ }
+  }
+  const pdfa = isPdfA(doc.catalog.lookup(N('Metadata')))
 
   const entries = ctx.enumerateIndirectObjects()
   // Soft masks are images too, but must stay single-channel; never re-encode them.
@@ -114,12 +128,15 @@ export async function compressPdf(
     if (dict.get(N('Subtype')) === N('Image')) {
       if (softMasks.has(ref.toString())) continue // part of another image
       report.images++
-      const outcome = !cfg.lossy ? 'losslessMode' : codec ? await recompressImage(ctx, ref, obj, codec, cfg) : 'encoding'
+      const outcome = !cfg.lossy ? 'losslessMode' : codec ? await recompressImage(ctx, ref, obj, codec, cfg, placements.get(ref.toString())) : 'encoding'
       if (outcome === 'ok') report.recompressed++
       else report.skipped[outcome]++
-    } else if (deflateIfUncompressed(ctx, ref, obj)) {
-      report.streamsDeflated++
     }
+  }
+  // Lossless pass over everything that is still deflate-compressed or uncompressed (fonts, page
+  // contents, masks, lossless images, metadata), at the strongest setting.
+  for (const [ref, obj] of ctx.enumerateIndirectObjects()) {
+    if (obj instanceof PDFRawStream && recompressStream(ctx, ref, obj, pdfa)) report.streamsDeflated++
   }
 
   onProgress(0.93, msg('prog.saving'))
@@ -146,17 +163,93 @@ function filterNames(dict: PDFDict): string[] | null {
   return null
 }
 
-function deflateIfUncompressed(ctx: PDFContext, ref: PDFRef, stream: PDFRawStream): boolean {
+/** PDF/A files declare themselves in their XMP metadata (pdfaid); their metadata must stay unfiltered. */
+function isPdfA(meta: PDFObject | undefined): boolean {
+  if (!(meta instanceof PDFRawStream)) return false
+  try {
+    const text = new TextDecoder('latin1').decode(decodePDFRawStream(meta).decode())
+    return /pdfaid:part/.test(text)
+  } catch {
+    return true // unreadable: be conservative
+  }
+}
+
+/**
+ * Losslessly recompress a stream at the strongest deflate setting when that saves at least 3%:
+ * uncompressed streams, and streams already deflated without a predictor (often at a weaker setting).
+ * Metadata is left readable in PDF/A files.
+ */
+function recompressStream(ctx: PDFContext, ref: PDFRef, stream: PDFRawStream, pdfa: boolean): boolean {
   const dict = stream.dict
+  if (stream.contents.length < 256) return false
   const filters = filterNames(dict)
-  if (!filters || filters.length) return false
-  // XMP metadata is conventionally left readable; tiny streams don't benefit.
-  if (dict.get(N('Type')) === N('Metadata') || stream.contents.length < 256) return false
-  const deflated = deflate(stream.contents)
-  if (deflated.length >= stream.contents.length * MIN_GAIN) return false
+  if (!filters || filters.length > 1 || (filters.length === 1 && filters[0] !== 'FlateDecode')) return false
+  if (dict.get(N('DecodeParms'))) return false
+  if (dict.get(N('Type')) === N('Metadata') && pdfa) return false
+  let raw: Uint8Array
+  try {
+    raw = filters.length ? decodePDFRawStream(stream).decode() : stream.contents
+  } catch {
+    return false
+  }
+  const deflated = deflate(raw, { level: 9 })
+  if (deflated.length >= stream.contents.length * 0.97) return false
   dict.set(N('Filter'), N('FlateDecode'))
   ctx.assign(ref, PDFRawStream.of(dict, deflated))
   return true
+}
+
+/** FNV-1a over the bytes: a quick key for spotting identical streams (confirmed byte by byte). */
+function fnv(bytes: Uint8Array): number {
+  let h = 0x811c9dc5
+  for (let i = 0; i < bytes.length; i++) h = Math.imul(h ^ bytes[i], 0x01000193)
+  return h >>> 0
+}
+
+/**
+ * Streams with identical dictionaries and bytes (the same photo or font embedded on every page) are
+ * stored once: every reference to a copy is pointed at the first. Returns how many copies were merged.
+ */
+export function mergeDuplicateStreams(ctx: PDFContext): number {
+  let merged = 0
+  // Two rounds: merging masks or fonts can make the dictionaries that point at them identical too.
+  for (let round = 0; round < 2; round++) {
+    const seen = new Map<string, PDFRef[]>()
+    const replace = new Map<string, PDFRef>()
+    for (const [ref, obj] of ctx.enumerateIndirectObjects()) {
+      if (!(obj instanceof PDFRawStream) || obj.contents.length < 512) continue
+      const key = `${obj.contents.length}:${fnv(obj.contents)}:${obj.dict.toString()}`
+      const same = seen.get(key)
+      const match = same?.find((r) => {
+        const o = ctx.lookup(r)
+        return o instanceof PDFRawStream && o.contents.length === obj.contents.length && o.contents.every((b, i) => b === obj.contents[i])
+      })
+      if (match) replace.set(ref.toString(), match)
+      else seen.set(key, [...(same ?? []), ref])
+    }
+    if (!replace.size) break
+    const swap = (v: PDFObject): PDFObject | null => (v instanceof PDFRef ? replace.get(v.toString()) ?? null : null)
+    const visit = (o: PDFObject | undefined, depth = 0) => {
+      if (!o || depth > 64) return
+      if (o instanceof PDFDict) {
+        for (const [k, v] of o.entries()) {
+          const r = swap(v)
+          if (r) o.set(k, r)
+          else visit(v, depth + 1)
+        }
+      } else if (o instanceof PDFArray) {
+        for (let i = 0; i < o.size(); i++) {
+          const v = o.get(i)
+          const r = swap(v)
+          if (r) o.set(i, r)
+          else visit(v, depth + 1)
+        }
+      } else if (o instanceof PDFRawStream) visit(o.dict, depth + 1)
+    }
+    for (const [, obj] of ctx.enumerateIndirectObjects()) visit(obj)
+    merged += replace.size
+  }
+  return merged
 }
 
 function num(dict: PDFDict, key: string): number | undefined {
@@ -184,37 +277,57 @@ async function recompressImage(
   stream: PDFRawStream,
   codec: ImageCodec,
   cfg: (typeof LEVELS)[CompressionLevel],
+  placement?: Placement,
 ): Promise<'ok' | SkipReason> {
   const dict = stream.dict
-  // Images with transparency are left alone so the mask and the image can never get out of step.
-  if (dict.lookup(N('SMask')) || dict.lookup(N('Mask')) || dict.lookup(N('SMaskInData'))) return 'transparency'
+  // A soft mask (or a stencil-mask stream) is mapped onto the image's area whatever either one's pixel
+  // size, so the colour image can be re-encoded and resized on its own; the mask is kept as it is.
+  // Colour-key masks (/Mask [ranges]) match exact colours that lossy encoding would change, and
+  // SMaskInData keeps the alpha inside a JPEG 2000 stream: those stay untouched.
+  if (dict.lookup(N('Mask')) instanceof PDFArray || dict.lookup(N('SMaskInData'))) return 'transparency'
   if (dict.lookup(N('ImageMask'))) return 'encoding'
   if (stream.contents.length < MIN_IMAGE_BYTES) return 'small'
-  const comp = components(ctx, dict)
+  const filters = filterNames(dict)
+  if (!filters || !filters.length) return 'encoding'
+  const isJpx = filters.length === 1 && filters[0] === 'JPXDecode'
+  const csObj = dict.lookup(N('ColorSpace'))
+  // JPEG 2000 may carry its own colour space (no /ColorSpace); otherwise it must be grey or RGB.
+  const comp = isJpx && !csObj ? { n: 0 as const, keepColorSpace: false } : components(ctx, dict)
   if (!comp) return 'colourSpace'
   // Decode arrays and non-8-bit samples don't survive lossy re-encoding faithfully.
-  if (dict.lookup(N('Decode')) || num(dict, 'BitsPerComponent') !== 8) return 'encoding'
+  if (dict.lookup(N('Decode')) || (!isJpx && num(dict, 'BitsPerComponent') !== 8)) return 'encoding'
   const width = num(dict, 'Width')
   const height = num(dict, 'Height')
   if (!width || !height || width * height > 100_000_000) return 'encoding'
-  const filters = filterNames(dict)
-  if (!filters || !filters.length) return 'encoding'
   const isJpeg = filters[filters.length - 1] === 'DCTDecode' && filters.slice(0, -1).every((f) => TRANSPORT_FILTERS.has(f))
-  const isLossless = !isJpeg && filters.every((f) => TRANSPORT_FILTERS.has(f))
-  if (!isJpeg && !isLossless) return 'encoding' // JPX, JBIG2, CCITT…
+  const isLossless = !isJpeg && !isJpx && filters.every((f) => TRANSPORT_FILTERS.has(f))
+  if (!isJpeg && !isLossless && !isJpx) return 'encoding' // JBIG2, CCITT…
+  if (isJpx && !codec.decodeJpx) return 'encoding'
   if (isLossless && !cfg.convertLossless) return 'keptLossless'
+
+  // Target size: no more pixels than the level's resolution at the largest size the image is drawn
+  // (and never more than the level's pixel limit). Images drawn nowhere we can see keep the pixel limit.
+  let maxDim = Math.min(cfg.maxDim, Math.max(width, height))
+  if (placement && Number.isFinite(cfg.dpi) && placement.w > 0 && placement.h > 0) {
+    const k = Math.max((placement.w / 72) * cfg.dpi / width, (placement.h / 72) * cfg.dpi / height)
+    // Only worth resizing when it drops at least a fifth of the pixels per side.
+    if (k < 0.8) maxDim = Math.min(maxDim, Math.max(16, Math.round(Math.max(width, height) * k)))
+  }
 
   let encoded: EncodedImage | null = null
   try {
     if (isJpeg) {
       const jpeg = filters.length === 1 ? stream.contents : stripTransportFilters(stream, filters.slice(0, -1))
-      const needsResize = Math.max(width, height) > cfg.maxDim
-      encoded = await codec.recompressJpeg(jpeg, needsResize ? cfg.maxDim : Math.max(width, height), cfg.quality)
+      encoded = await codec.recompressJpeg(jpeg, maxDim, cfg.quality)
       if (!encoded) return 'colourSpace' // e.g. a CMYK/YCCK JPEG declared as RGB
+    } else if (isJpx) {
+      const img = await codec.decodeJpx!(stream.contents, comp.n === 0 ? undefined : comp.n)
+      if (!img) return 'colourSpace' // CMYK, alpha or high bit depth inside the codestream
+      encoded = await codec.encodeRaw(img.pixels, img.width, img.height, img.comps, Math.min(maxDim, Math.max(img.width, img.height)), cfg.quality)
     } else {
-      const raw = decodeLosslessImage(stream, filters, width, height, comp.n)
+      const raw = decodeLosslessImage(stream, filters, width, height, comp.n as 1 | 3)
       if (!raw) return 'encoding'
-      encoded = await codec.encodeRaw(raw, width, height, comp.n, cfg.maxDim, cfg.quality)
+      encoded = await codec.encodeRaw(raw, width, height, comp.n as 1 | 3, maxDim, cfg.quality)
     }
   } catch {
     return 'decodeFailed' // undecodable image: leave it exactly as it was

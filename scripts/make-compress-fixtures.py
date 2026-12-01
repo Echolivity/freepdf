@@ -77,3 +77,10 @@ c.save()
 with open(os.path.join(OUT, 'srgb.icc'), 'wb') as f:
     f.write(ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes())
 print('compression fixtures written to', os.path.abspath(OUT))
+
+# JPEG 2000 photo (a raw codestream, as PDFs embed it with /JPXDecode), for converting JPX to JPEG.
+# The unit test wraps it in a PDF itself; Pillow has no PDF writer for JPX.
+b = io.BytesIO()
+photo(900, 600, 11).save(b, 'JPEG2000', irreversible=False, no_jp2=True)
+open(os.path.join(OUT, 'photo.j2k'), 'wb').write(b.getvalue())
+print('photo.j2k', len(b.getvalue()))

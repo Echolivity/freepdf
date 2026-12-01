@@ -122,14 +122,15 @@ test.describe('Phase 1 tools (end-to-end in a real browser)', () => {
     await expect(page.getByTestId('file-note')).toContainText('3 left unchanged (kept as-is in Lossless mode ×3)')
   })
 
-  test('Compress PDF: skipped content is reported (transparency, CMYK)', async ({ page }) => {
+  test('Compress PDF: skipped content is reported (CMYK); transparent images are compressed', async ({ page }) => {
     await page.goto('/compress-pdf')
     await upload(page, 'compress/mixed-colour.pdf', 'compress/transparent.pdf')
     await page.getByTestId('run').click()
     await expect(page.getByTestId('download-zip')).toBeVisible({ timeout: 60_000 })
     const list = page.getByRole('list', { name: 'Output files' })
     await expect(list).toContainText('3 of 4 images re-encoded · 1 left unchanged (CMYK or special colours)')
-    await expect(list).toContainText('1 left unchanged (transparency)')
+    // The colour image is re-encoded and its soft mask kept (see compress.ts).
+    await expect(list).toContainText(/transparent-compressed\.pdf[\s\S]*1 of 1 image re-encoded/)
   })
 
   test('PDF to JPG: one JPEG per page at chosen DPI', async ({ page }) => {

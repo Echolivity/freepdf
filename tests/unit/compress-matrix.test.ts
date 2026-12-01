@@ -74,16 +74,20 @@ describe('compression levels behave differently and predictably', () => {
 })
 
 describe('content that must not be damaged is skipped and reported', () => {
-  it('transparent images are untouched and still render identically', async () => {
+  it('transparent images: the colour image is re-encoded, its soft mask kept, and the page looks the same', async () => {
     const before = await images(fixture('compress/transparent.pdf'))
     const r = await run('transparent.pdf', 'strong')
-    expect(r.report.skipped.transparency).toBe(1)
-    expect(r.report.recompressed).toBe(0)
+    expect(r.report.skipped.transparency).toBe(0)
+    expect(r.report.recompressed).toBe(1)
     const out = r.bytes
     const after = await images(out)
-    // Same image + mask dimensions; base image still carries its soft mask.
-    expect(after.map((i) => [i.w, i.h, i.smask]).sort()).toEqual(before.map((i) => [i.w, i.h, i.smask]).sort())
-    expect(meanDiff(await renderPage(fixture('compress/transparent.pdf'), 1, 0.5), await renderPage(out, 1, 0.5))).toBe(0)
+    // The base image still carries a soft mask, and the mask is the same size as before.
+    expect(after.filter((i) => i.smask)).toHaveLength(1)
+    const mask = (list: typeof before) => list.find((i) => !i.smask && i.cs === '/DeviceGray')!
+    expect([mask(after).w, mask(after).h]).toEqual([mask(before).w, mask(before).h])
+    expect(out.length).toBeLessThan(fixture('compress/transparent.pdf').length / 5)
+    expect(meanDiff(await renderPage(fixture('compress/transparent.pdf'), 1, 0.5), await renderPage(out, 1, 0.5))).toBeLessThan(6)
+    qpdfCheck(out)
   }, 60_000)
 
   it('mixed colour spaces: RGB, grey and lossless are compressed; CMYK is skipped untouched', async () => {

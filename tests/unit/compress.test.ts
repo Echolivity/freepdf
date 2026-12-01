@@ -78,18 +78,42 @@ describe('compress', () => {
 })
 
 describe('compress safety', () => {
-  it('never re-encodes images that have transparency (soft mask)', async () => {
+  it('images with a soft mask: the colour image is re-encoded, the mask itself is kept as it was', async () => {
     const doc = await PDFDocument.create()
     const img = await doc.embedPng(fixture('alpha-noise.png'))
     doc.addPage([300, 300]).drawImage(img, { x: 0, y: 0, width: 300, height: 300 })
     const bytes = await doc.save()
+    const masks = async (b: Uint8Array) => {
+      const d = await PDFDocument.load(b)
+      const out: string[] = []
+      for (const [, o] of d.context.enumerateIndirectObjects()) {
+        const sm = o instanceof PDFRawStream ? o.dict.lookup(PDFName.of('SMask')) : undefined
+        if (sm instanceof PDFRawStream) out.push(`${sm.contents.length}:${sm.dict.get(PDFName.of('Width'))}`)
+      }
+      return out
+    }
     let calls = 0
     const spy: ImageCodec = {
       recompressJpeg: async () => { calls++; return { bytes: smallJpeg, width: 400, height: 300 } },
       encodeRaw: async () => { calls++; return { bytes: smallJpeg, width: 400, height: 300 } },
     }
     const res = await compressPdf({ name: 'a.pdf', bytes }, 'strong', spy)
+    expect(calls).toBe(1)
+    expect(res.imagesRecompressed).toBe(1)
+    expect(await masks(res.bytes)).toEqual(await masks(bytes))
+  })
+
+  it('never re-encodes images with a colour-key mask (exact colours made transparent)', async () => {
+    const doc = await PDFDocument.create()
+    const img = await doc.embedJpg(fixture('big.jpg'))
+    doc.addPage([300, 300]).drawImage(img, { x: 0, y: 0, width: 300, height: 300 })
+    const loaded = await PDFDocument.load(await doc.save())
+    const [, im] = loaded.context.enumerateIndirectObjects().find(([, o]) => o instanceof PDFRawStream && o.dict.get(PDFName.of('Subtype')) === PDFName.of('Image'))!
+    ;(im as PDFRawStream).dict.set(PDFName.of('Mask'), loaded.context.obj([250, 255, 250, 255, 250, 255]))
+    let calls = 0
+    const spy: ImageCodec = { recompressJpeg: async () => { calls++; return null }, encodeRaw: async () => { calls++; return null } }
+    const res = await compressPdf({ name: 'k.pdf', bytes: await loaded.save() }, 'strong', spy)
     expect(calls).toBe(0)
-    expect(res.imagesRecompressed).toBe(0)
+    expect(res.report.skipped.transparency).toBe(1)
   })
 })

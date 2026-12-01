@@ -1,5 +1,6 @@
 import type { EncodedImage, ImageCodec } from '../lib/pdf/compress'
 import { LIMITS } from '../config'
+import { version as pdfjsVersion } from 'pdfjs-dist/package.json'
 
 /** Image codec built on OffscreenCanvas; works inside Web Workers in all current browsers. */
 
@@ -56,6 +57,15 @@ export const canvasCodec: ImageCodec = {
     } finally {
       bitmap.close()
     }
+  },
+
+  async decodeJpx(bytes, comps) {
+    // The same OpenJPEG module PDF.js renders with, from this site (scripts/copy-pdfjs-assets.mjs).
+    const { configureJpx, decodeJpx } = await import('../lib/pdf/jpx')
+    configureJpx({ wasmUrl: new URL(`${import.meta.env.BASE_URL}pdfjs/${pdfjsVersion}/wasm/`, self.location.origin).href })
+    const img = await decodeJpx(bytes, comps)
+    if (img) assertSafeDimensions(img.width, img.height)
+    return img
   },
 
   async encodeRaw(pixels, w, h, comps, maxDim, quality): Promise<EncodedImage | null> {

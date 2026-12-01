@@ -75,7 +75,7 @@ test('each tool page explains formats, limits, privacy and answers common questi
   await expect(about).toContainText('Your files are never uploaded.')
   const q = page.getByText('Why didn’t my file get smaller?')
   await q.click()
-  await expect(page.getByText(/CMYK images and images with transparency/)).toBeVisible()
+  await expect(page.getByText(/CMYK images and images with exact-colour transparency/)).toBeVisible()
 })
 
 test('every route is served as its own HTML file with its own title and description', async ({ request }) => {
