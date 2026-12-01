@@ -77,8 +77,8 @@ describe('compression by resolution', () => {
     const src = await doc.save()
     expect(await images(src)).toHaveLength(4)
     const r = await compressPdf({ name: 'dup.pdf', bytes: src }, 'lossless', null)
-    // The three repeated photos, plus anything else repeated per page.
-    expect(r.report.duplicatesMerged).toBeGreaterThanOrEqual(3)
+    // The three repeated photos (each copy counted once).
+    expect(r.report.duplicatesMerged).toBe(3)
     expect(await images(r.bytes)).toHaveLength(1)
     expect(r.bytes.length).toBeLessThan(src.length / 3)
     for (const p of [1, 4]) expect(meanDiff(await renderPage(src, p, 0.3), await renderPage(r.bytes, p, 0.3))).toBe(0)

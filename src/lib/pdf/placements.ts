@@ -87,16 +87,24 @@ export function scanContent(data: Uint8Array, onOp: (op: string, args: (number |
   }
 }
 
+/**
+ * A page's content, decoded. A content array is one stream split at arbitrary token boundaries
+ * (even between operands and their operator), so the parts are joined with whitespace and read as one.
+ */
 function contentBytes(ctx: PDFContext, contents: PDFObject | undefined): Uint8Array[] {
   const list = contents instanceof PDFArray ? contents.asArray() : contents ? [contents] : []
-  const out: Uint8Array[] = []
+  const parts: Uint8Array[] = []
   for (const r of list) {
     const s = r instanceof PDFRef ? ctx.lookup(r) : r
     if (s instanceof PDFRawStream) {
-      try { out.push(decodePDFRawStream(s).decode()) } catch { /* undecodable: skip */ }
+      try { parts.push(decodePDFRawStream(s).decode()) } catch { /* undecodable: skip */ }
     }
   }
-  return out
+  if (parts.length < 2) return parts
+  const joined = new Uint8Array(parts.reduce((n, p) => n + p.length + 1, 0))
+  let at = 0
+  for (const p of parts) { joined.set(p, at); joined[at + p.length] = 10; at += p.length + 1 }
+  return [joined]
 }
 
 const numArr = (o: PDFObject | undefined): M | null => {

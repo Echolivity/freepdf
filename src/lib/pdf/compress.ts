@@ -212,12 +212,14 @@ function fnv(bytes: Uint8Array): number {
  */
 export function mergeDuplicateStreams(ctx: PDFContext): number {
   let merged = 0
+  // Copies already redirected stay in the file until removeUnreachable; never count them twice.
+  const gone = new Set<string>()
   // Two rounds: merging masks or fonts can make the dictionaries that point at them identical too.
   for (let round = 0; round < 2; round++) {
     const seen = new Map<string, PDFRef[]>()
     const replace = new Map<string, PDFRef>()
     for (const [ref, obj] of ctx.enumerateIndirectObjects()) {
-      if (!(obj instanceof PDFRawStream) || obj.contents.length < 512) continue
+      if (!(obj instanceof PDFRawStream) || obj.contents.length < 512 || gone.has(ref.toString())) continue
       const key = `${obj.contents.length}:${fnv(obj.contents)}:${obj.dict.toString()}`
       const same = seen.get(key)
       const match = same?.find((r) => {
@@ -247,6 +249,7 @@ export function mergeDuplicateStreams(ctx: PDFContext): number {
       } else if (o instanceof PDFRawStream) visit(o.dict, depth + 1)
     }
     for (const [, obj] of ctx.enumerateIndirectObjects()) visit(obj)
+    for (const k of replace.keys()) gone.add(k)
     merged += replace.size
   }
   return merged
