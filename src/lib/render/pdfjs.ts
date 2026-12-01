@@ -66,6 +66,8 @@ export async function openPdf(data: Uint8Array, opts: { password?: string; name?
     enableXfa: false,
     stopAtErrors: false,
     disableWorkerRendering: !!opts.forExport,
+    // Converters need fonts' real names (to carry the font into Word); costs a little memory, so export only.
+    fontExtraProperties: !!opts.forExport,
   })
   try {
     const doc = await task.promise

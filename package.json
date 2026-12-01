@@ -4,9 +4,9 @@
   "version": "1.2.0",
   "type": "module",
   "scripts": {
-    "predev": "node scripts/copy-pdfjs-assets.mjs && node scripts/copy-ocr-assets.mjs",
+    "predev": "node scripts/patch-pdfjs.mjs && node scripts/copy-pdfjs-assets.mjs && node scripts/copy-ocr-assets.mjs",
     "dev": "vite",
-    "prebuild": "node scripts/copy-pdfjs-assets.mjs && node scripts/copy-ocr-assets.mjs",
+    "prebuild": "node scripts/patch-pdfjs.mjs && node scripts/copy-pdfjs-assets.mjs && node scripts/copy-ocr-assets.mjs",
     "build": "tsc -b && vite build",
     "preview": "vite preview --port 4173 --strictPort",
     "typecheck": "tsc -b",
@@ -19,7 +19,8 @@
     "audit": "node scripts/audit.mjs",
     "test:cloudflare": "node scripts/test-cloudflare.mjs",
     "qa": "node qa/run.mjs",
-    "qa:cloudflare": "node qa/run.mjs --cloudflare"
+    "qa:cloudflare": "node qa/run.mjs --cloudflare",
+    "postinstall": "node scripts/patch-pdfjs.mjs"
   },
   "dependencies": {
     "@fontsource-variable/bricolage-grotesque": "^5.3.0",

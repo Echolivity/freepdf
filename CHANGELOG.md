@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased — PDF to Word: forms, Arabic ligatures, photo grids
+
+- **Fixed:** Arabic ligatures were extracted backwards in every text-reading tool (PDF to Word, Excel,
+  Text and HTML, bank statements, Redact search, Fill & Sign), so "المجال" read "املجال" and "الاسم"
+  read "االسم". PDF.js 6 reverses right-to-left runs character by character, including the characters
+  inside a ligature glyph. `scripts/patch-pdfjs.mjs` (run on install, dev and build) pre-reverses such
+  glyphs. It fails loudly if a PDF.js upgrade changes that code, and a unit test runs against the patched build.
+- **Added:** PDF to Word rebuilds tables from what is drawn on the page (coloured cell backgrounds,
+  stroked borders, ruling lines), not only from text alignment. Forms with wrapped labels and empty
+  cells come out as one real table with merged cells, cell shading, right-to-left column order and
+  each cell's font. Ruled tables also keep their header shading and bold type.
+- **Added:** the PDF's fonts carry over to Word (e.g. Sakkal Majalla, Calibri) as the document's default
+  Latin and Arabic fonts and per table cell. PDF.js is opened with `fontExtraProperties` for export only.
+- **Changed:** pictures in a row (a photo grid) stay side by side in Word instead of stacking in one
+  column.
+- **Tests:** a synthetic Arabic form (`scripts/make-table-form-fixture.mjs`), unit tests for ligature
+  order (confirmed failing on unpatched PDF.js), drawn-table rebuilding, font names and picture rows, and
+  a browser test for the form.
+
 ## Unreleased — faster pages
 
 - **Changed:** PDF.js (about 130 KB gzipped) loads when the first PDF is opened, not with the tool

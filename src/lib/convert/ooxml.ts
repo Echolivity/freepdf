@@ -40,11 +40,23 @@ export async function finish(zip: JSZip): Promise<Uint8Array> {
 export type DocxPart =
   | { type: 'p'; kind: BlockKind; text: string; size: number; rtl: boolean; align: 'start' | 'center' | 'end' }
   | { type: 'image'; bytes: Uint8Array; ext: 'png' | 'jpeg'; width: number; height: number }
+  /** Pictures side by side on one line (a row of a photo grid), left to right; widths in points. */
+  | { type: 'imageRow'; images: { bytes: Uint8Array; ext: 'png' | 'jpeg'; width: number; height: number }[]; gap: number }
   | { type: 'pageBreak' }
   /** A table rebuilt from text positions: rows of cells (null = empty), column widths in points. */
   | { type: 'table'; rows: (string | null)[][]; widths: number[]; rtl: boolean; size: number }
+  /** A table rebuilt from drawn cells: column widths and row heights in points, merged cells, shading. */
+  | { type: 'grid'; cols: number[]; rows: number[]; rtl: boolean; cells: { col: number; row: number; colSpan: number; rowSpan: number; lines: string[]; fill: string | null; size: number; rtl: boolean; align: 'start' | 'center' | 'end'; font: string | null; bold: boolean }[] }
 
-export interface DocxOptions { title: string; pageWidth: number; pageHeight: number; margins: { top: number; right: number; bottom: number; left: number }; bodySize: number }
+export interface DocxOptions {
+  title: string
+  pageWidth: number
+  pageHeight: number
+  margins: { top: number; right: number; bottom: number; left: number }
+  bodySize: number
+  /** The PDF's main fonts, used as the document's defaults (Latin and complex-script text). */
+  fonts?: { latin?: string; complex?: string }
+}
 
 function docxTable(t: Extract<DocxPart, { type: 'table' }>, contentW: number, bodySize: number): string {
   const tw = (pt: number) => Math.max(1, Math.round(pt * 20))
@@ -72,25 +84,88 @@ function docxTable(t: Extract<DocxPart, { type: 'table' }>, contentW: number, bo
   return `<w:tbl>${tblPr}${grid}${rows.join('')}</w:tbl><w:p><w:pPr><w:spacing w:after="0"/></w:pPr></w:p>`
 }
 
+function docxGrid(t: Extract<DocxPart, { type: 'grid' }>, contentW: number, bodySize: number): string {
+  const tw = (pt: number) => Math.max(1, Math.round(pt * 20))
+  const total = t.cols.reduce((a, b) => a + b, 0) || 1
+  // Column widths keep their PDF proportions; a right-to-left table is written first column = rightmost
+  // (bidiVisual), so its grid is listed right to left.
+  const n = t.cols.length
+  const vis = (c: number) => (t.rtl ? n - 1 - c : c)
+  // The PDF's widths, shrunk only if the table is wider than the text area.
+  const widths = t.cols.map((w) => tw(w * Math.min(1, contentW / total)))
+  const gridCols = Array.from({ length: n }, (_, k) => widths[vis(k)])
+  const border = (side: string) => `<w:${side} w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/>`
+  const borders = `<w:tblBorders>${['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map(border).join('')}</w:tblBorders>`
+  const tblPr = `<w:tblPr>${t.rtl ? '<w:bidiVisual/>' : ''}<w:tblW w:w="${gridCols.reduce((a, b) => a + b, 0)}" w:type="dxa"/><w:jc w:val="center"/>${borders}<w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="80" w:type="dxa"/><w:right w:w="80" w:type="dxa"/></w:tblCellMar></w:tblPr>`
+  const grid = `<w:tblGrid>${gridCols.map((c) => `<w:gridCol w:w="${c}"/>`).join('')}</w:tblGrid>`
+  const rows: string[] = []
+  for (let r = 0; r < t.rows.length; r++) {
+    const tcs: string[] = []
+    // Walk the row in written (logical) order; each cell starts at a column in page order.
+    for (let k = 0; k < n; k++) {
+      // The cell whose written first column is k: in page order its span ends (rtl) or starts at vis(k).
+      const cell = t.cells.find((c) => c.row <= r && r < c.row + c.rowSpan && (t.rtl ? c.col + c.colSpan - 1 === vis(k) : c.col === vis(k)))
+      if (!cell) continue
+      const w = Array.from({ length: cell.colSpan }, (_, j) => widths[cell.col + j]).reduce((a, b) => a + b, 0)
+      const merge = cell.rowSpan > 1 ? (r === cell.row ? '<w:vMerge w:val="restart"/>' : '<w:vMerge/>') : ''
+      const span = cell.colSpan > 1 ? `<w:gridSpan w:val="${cell.colSpan}"/>` : ''
+      const shd = cell.fill ? `<w:shd w:val="clear" w:color="auto" w:fill="${cell.fill}"/>` : ''
+      const tcPr = `<w:tcPr><w:tcW w:w="${w}" w:type="dxa"/>${span}${merge}${shd}<w:vAlign w:val="center"/></w:tcPr>`
+      const first = r === cell.row
+      const half = Math.max(2, Math.round(cell.size * 2))
+      const sz = Math.abs(cell.size - bodySize) > 0.6 ? `<w:sz w:val="${half}"/><w:szCs w:val="${half}"/>` : ''
+      const lines = first && cell.lines.length ? cell.lines : ['']
+      const jcVal = cell.align === 'center' ? 'center' : cell.align === 'end' ? (cell.rtl ? 'left' : 'right') : cell.rtl ? 'right' : 'left'
+      const paras = lines.map((line) => {
+        const rtl = cell.rtl || isRtlText(line)
+        const font = cell.font ? `<w:rFonts w:ascii="${xmlText(cell.font)}" w:hAnsi="${xmlText(cell.font)}" w:cs="${xmlText(cell.font)}"/>` : ''
+        const bold = cell.bold ? '<w:b/><w:bCs/>' : ''
+        const run = line ? `<w:r><w:rPr>${font}${bold}${rtl ? '<w:rtl/>' : ''}${sz}</w:rPr><w:t xml:space="preserve">${xmlText(line)}</w:t></w:r>` : ''
+        return `<w:p><w:pPr><w:spacing w:before="20" w:after="20"/>${rtl ? '<w:bidi/>' : ''}<w:jc w:val="${jcVal}"/></w:pPr>${run}</w:p>`
+      })
+      tcs.push(`<w:tc>${tcPr}${paras.join('')}</w:tc>`)
+    }
+    rows.push(`<w:tr><w:trPr><w:trHeight w:val="${tw(t.rows[r])}" w:hRule="atLeast"/><w:cantSplit/></w:trPr>${tcs.join('')}</w:tr>`)
+  }
+  return `<w:tbl>${tblPr}${grid}${rows.join('')}</w:tbl><w:p><w:pPr><w:spacing w:after="0"/></w:pPr></w:p>`
+}
+
 export async function buildDocx(parts: DocxPart[], o: DocxOptions): Promise<Uint8Array> {
   const zip = new JSZip()
   const rels: string[] = ['<Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>']
   const contentW = o.pageWidth - o.margins.left - o.margins.right
   let img = 0
   const body: string[] = []
+  /** A picture as an inline drawing run, added to the package. */
+  const inlinePicture = (im: { bytes: Uint8Array; ext: 'png' | 'jpeg'; width: number; height: number }, scale: number) => {
+    img++
+    const name = `image${img}.${im.ext === 'png' ? 'png' : 'jpeg'}`
+    zip.file(`word/media/${name}`, im.bytes)
+    rels.push(`<Relationship Id="rIdImg${img}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${name}"/>`)
+    const cx = Math.round(im.width * scale * EMU)
+    const cy = Math.round(im.height * scale * EMU)
+    return `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${img}" name="Picture ${img}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${img}" name="${name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdImg${img}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`
+  }
   const half = (pt: number) => Math.max(2, Math.round(pt * 2))
   for (const part of parts) {
     if (part.type === 'pageBreak') { body.push('<w:p><w:r><w:br w:type="page"/></w:r></w:p>'); continue }
     if (part.type === 'table') { body.push(docxTable(part, contentW, o.bodySize)); continue }
+    if (part.type === 'grid') { body.push(docxGrid(part, contentW, o.bodySize)); continue }
+    if (part.type === 'imageRow') {
+      // One line of pictures, scaled together so the row fits the text width; spaces keep them apart.
+      // Spacers are non-breaking spaces (about 3 pt each at body size); the row is scaled to leave room for
+      // them plus 4% so Word never wraps the last picture onto a new line.
+      const spaces = Math.max(1, Math.min(6, Math.round(part.gap / 6)))
+      const spacerW = spaces * 3.5 * (part.images.length - 1)
+      const widths = part.images.reduce((s, im) => s + im.width, 0)
+      const scale = Math.min(1, ((contentW - spacerW) * 0.96) / widths)
+      const runs = part.images.map((im) => inlinePicture(im, scale))
+      const spacer = `<w:r><w:t xml:space="preserve">${'\u00a0'.repeat(spaces)}</w:t></w:r>`
+      body.push(`<w:p><w:pPr><w:jc w:val="center"/></w:pPr>${runs.join(spacer)}</w:p>`)
+      continue
+    }
     if (part.type === 'image') {
-      img++
-      const name = `image${img}.${part.ext === 'png' ? 'png' : 'jpeg'}`
-      zip.file(`word/media/${name}`, part.bytes)
-      rels.push(`<Relationship Id="rIdImg${img}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${name}"/>`)
-      const scale = Math.min(1, contentW / part.width)
-      const cx = Math.round(part.width * scale * EMU)
-      const cy = Math.round(part.height * scale * EMU)
-      body.push(`<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${img}" name="Picture ${img}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${img}" name="${name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdImg${img}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`)
+      body.push(`<w:p>${inlinePicture(part, Math.min(1, contentW / part.width))}</w:p>`)
       continue
     }
     const style = part.kind === 'p' ? '' : `<w:pStyle w:val="Heading${part.kind.slice(1)}"/>`
@@ -106,7 +181,7 @@ export async function buildDocx(parts: DocxPart[], o: DocxOptions): Promise<Uint
   zip.file('word/document.xml', `${XML}<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body>${body.join('')}${sect}</w:body></w:document>`)
   const b = half(o.bodySize)
   const heading = (n: number, size: number) => `<w:style w:type="paragraph" w:styleId="Heading${n}"><w:name w:val="heading ${n}"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="9"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before="${n === 1 ? 360 : 240}" w:after="120"/><w:outlineLvl w:val="${n - 1}"/></w:pPr><w:rPr><w:b/><w:bCs/><w:sz w:val="${size}"/><w:szCs w:val="${size}"/></w:rPr></w:style>`
-  zip.file('word/styles.xml', `${XML}<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:eastAsia="Arial" w:cs="Arial"/><w:sz w:val="${b}"/><w:szCs w:val="${b}"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="264" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>${heading(1, Math.round(b * 1.8))}${heading(2, Math.round(b * 1.45))}${heading(3, Math.round(b * 1.2))}</w:styles>`)
+  zip.file('word/styles.xml', `${XML}<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="${xmlText(o.fonts?.latin ?? 'Arial')}" w:hAnsi="${xmlText(o.fonts?.latin ?? 'Arial')}" w:eastAsia="Arial" w:cs="${xmlText(o.fonts?.complex ?? o.fonts?.latin ?? 'Arial')}"/><w:sz w:val="${b}"/><w:szCs w:val="${b}"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="264" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>${heading(1, Math.round(b * 1.8))}${heading(2, Math.round(b * 1.45))}${heading(3, Math.round(b * 1.2))}</w:styles>`)
   zip.file('word/_rels/document.xml.rels', `${XML}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rels.join('')}</Relationships>`)
   zip.file('[Content_Types].xml', `${XML}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>`)
   zip.file('_rels/.rels', rootRels('word/document.xml'))

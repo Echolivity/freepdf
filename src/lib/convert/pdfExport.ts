@@ -32,6 +32,8 @@ export interface Span {
   /** Rotation in degrees (clockwise, CSS/SVG convention). */
   angle: number
   width: number
+  /** PDF.js's name for the span's font (resolve with the page's commonObjs once its operator list is loaded). */
+  font?: string
 }
 
 function mul(m1: number[], m2: number[]): number[] {
@@ -49,12 +51,12 @@ export async function readPageText(doc: DocLike, n: number): Promise<PageText> {
     const lines = buildLines(itemsFromContent(content))
     const spans: Span[] = []
     for (const raw of content.items) {
-      const it = raw as { str?: string; transform?: number[]; width?: number }
+      const it = raw as { str?: string; transform?: number[]; width?: number; fontName?: string }
       if (!it.str?.trim() || !it.transform) continue
       const m = mul(vp.transform, it.transform)
       const size = Math.hypot(m[2], m[3])
       if (!size || !Number.isFinite(m[4]) || !Number.isFinite(m[5])) continue
-      spans.push({ str: it.str, x: m[4], y: m[5], size, angle: (Math.atan2(m[1], m[0]) * 180) / Math.PI, width: Math.abs(it.width ?? 0) })
+      spans.push({ str: it.str, x: m[4], y: m[5], size, angle: (Math.atan2(m[1], m[0]) * 180) / Math.PI, width: Math.abs(it.width ?? 0), font: it.fontName })
     }
     return { number: n, width: vp.width, height: vp.height, lines, spans }
   } finally {

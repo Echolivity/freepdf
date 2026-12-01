@@ -8,6 +8,7 @@ import { buildDocx, buildPptx, buildXlsx, type DocxPart, type Slide, type SlideT
 import { readPageText, type DocLike, type PageText } from './pdfExport'
 import { bodySize, buildBlocks, isRtlText, type Block } from './pdfText'
 import { gridFromSpans, rowsFromSpans } from './pdfTables'
+import { drawnShapes, findDrawnTables, pdfFontFamily, type DrawnTable, type FontOf } from './drawnTables'
 import { CancelledError } from '../workerClient'
 
 export interface PageImage { x: number; y: number; w: number; h: number }
@@ -108,7 +109,9 @@ function align(b: Block, pageWidth: number): 'start' | 'center' | 'end' {
 }
 
 export async function pdfToDocx(doc: DocLike, pages: number[], o: WordOptions & { OPS: Ops; crop: Cropper; readText?: ReadText; signal?: AbortSignal; onProgress?: (f: number) => void }): Promise<{ bytes: Uint8Array; images: number; tables: number; text: boolean }> {
-  const read: { text: PageText; images: PageImage[] }[] = []
+  const read: { text: PageText; images: PageImage[]; grids: DrawnTable[] }[] = []
+  const fontTally = { latin: new Map<string, number>(), complex: new Map<string, number>() }
+  const top = (m: Map<string, number>) => [...m.entries()].sort((a, b) => b[1] - a[1]).at(0)?.[0]
   for (let k = 0; k < pages.length; k++) {
     if (o.signal?.aborted) throw new CancelledError()
     const text: PageText & { ocr?: boolean } = o.readText ? await o.readText(pages[k]) : await readPageText(doc, pages[k])
@@ -116,7 +119,22 @@ export async function pdfToDocx(doc: DocLike, pages: number[], o: WordOptions & 
     // A page recognised with OCR is a scan: its text is now in the document, so the page-sized scan
     // picture itself would only repeat it. Smaller pictures on the page stay.
     if (text.ocr) images = images.filter((im) => im.w * im.h < text.width * text.height * 0.5)
-    read.push({ text, images })
+    // Tables drawn as cells (forms with coloured cells, ruled grids): rebuilt from the drawing itself.
+    const pg = (await doc.getPage(pages[k])) as unknown as OpPage & { commonObjs?: { has(n: string): boolean; get(n: string): { name?: string } } }
+    const shapes = o.tables === false || text.ocr ? null : await drawnShapes(pg, o.OPS)
+    // Fonts' real names are known once the operator list is loaded (and the doc opened for export).
+    const fontOf: FontOf = (n) => {
+      try { return n && pg.commonObjs?.has(n) ? pdfFontFamily(pg.commonObjs.get(n).name) : null } catch { return null }
+    }
+    for (const s of text.spans) {
+      const f = fontOf(s.font)
+      if (f) {
+        const tally = isRtlText(s.str) ? fontTally.complex : fontTally.latin
+        tally.set(f.family, (tally.get(f.family) ?? 0) + s.str.length)
+      }
+    }
+    const grids = shapes ? findDrawnTables(shapes, text.spans, fontOf) : []
+    read.push({ text, images, grids })
     o.onProgress?.(((k + 1) / pages.length) * 0.6)
   }
   const body = bodySize(read.flatMap((r) => r.text.lines))
@@ -132,12 +150,22 @@ export async function pdfToDocx(doc: DocLike, pages: number[], o: WordOptions & 
   const margins = { top: 54, bottom: 54, left: side(minX), right: side(first.width - maxX) }
 
   for (let k = 0; k < read.length; k++) {
-    const { text, images } = read[k]
+    const { text, images, grids } = read[k]
     if (k > 0 && o.pageBreaks) parts.push({ type: 'pageBreak' })
     // Text blocks and pictures in reading order (top of the page first). Line y is a baseline in user
     // space (y up); image y is from the top in viewport space.
     const items: { top: number; part: () => Promise<DocxPart> }[] = []
-    const blocks = buildBlocks(text.lines, body)
+    // Lines inside a drawn table become its cells, not running text.
+    const inGrid = (l: (typeof text.lines)[number]) => grids.some((g) => {
+      const top = text.height - l.y
+      const overlap = Math.min(l.x1, g.x + g.w) - Math.max(l.x0, g.x)
+      return top >= g.y - 1 && top <= g.y + g.h + 1 && overlap >= (l.x1 - l.x0) * 0.5
+    })
+    for (const g of grids) {
+      items.push({ top: g.y, part: async () => ({ type: 'grid', cols: g.cols, rows: g.rows, rtl: g.rtl, cells: g.cells }) })
+      tableCount++
+    }
+    const blocks = buildBlocks(text.lines.filter((l) => !inGrid(l)), body)
     const tables = o.tables === false ? [] : findTables(blocks, text)
     const topOf = (b: Block) => text.height - Math.max(...b.lines.map((l) => l.y + l.size))
     for (let bi = 0; bi < blocks.length; bi++) {
@@ -152,14 +180,29 @@ export async function pdfToDocx(doc: DocLike, pages: number[], o: WordOptions & 
       const b = blocks[bi]
       items.push({ top: topOf(b), part: async () => ({ type: 'p', kind: b.kind, text: b.text, size: b.size, rtl: b.rtl, align: align(b, text.width) }) })
     }
-    for (const img of images) {
+    // Pictures that share a horizontal band (a row of a photo grid) stay side by side, left to right.
+    const rowsOfImages: PageImage[][] = []
+    for (const img of [...images].sort((a, b) => a.y - b.y)) {
+      const row = rowsOfImages.find((r) => r.some((q) => Math.min(q.y + q.h, img.y + img.h) - Math.max(q.y, img.y) >= Math.min(q.h, img.h) * 0.5))
+      if (row) row.push(img)
+      else rowsOfImages.push([img])
+    }
+    const picture = async (img: PageImage) => {
+      const scale = Math.min(3, Math.max(1, 1600 / Math.max(img.w, img.h)))
+      const c = await o.crop(text.number, img, scale)
+      imageCount++
+      return { bytes: c.bytes, ext: c.ext, width: img.w, height: img.h }
+    }
+    for (const row of rowsOfImages) {
+      const sorted = [...row].sort((a, b) => a.x - b.x)
       items.push({
-        top: img.y,
+        top: Math.min(...row.map((r) => r.y)),
         part: async () => {
-          const scale = Math.min(3, Math.max(1, 1600 / Math.max(img.w, img.h)))
-          const c = await o.crop(text.number, img, scale)
-          imageCount++
-          return { type: 'image', bytes: c.bytes, ext: c.ext, width: img.w, height: img.h }
+          if (sorted.length === 1) return { type: 'image', ...(await picture(sorted[0])) }
+          const pics = []
+          for (const img of sorted) pics.push(await picture(img))
+          const gaps = sorted.slice(1).map((img, i) => img.x - (sorted[i].x + sorted[i].w))
+          return { type: 'imageRow', images: pics, gap: Math.max(4, Math.min(36, gaps.reduce((s, g) => s + g, 0) / gaps.length)) }
         },
       })
     }
@@ -171,7 +214,8 @@ export async function pdfToDocx(doc: DocLike, pages: number[], o: WordOptions & 
     o.onProgress?.(0.6 + ((k + 1) / read.length) * 0.35)
   }
   const hasText = allLines.some((l) => l.text.trim())
-  const bytes = await buildDocx(parts, { title: o.title, pageWidth: first.width, pageHeight: first.height, margins, bodySize: Math.max(8, Math.min(14, body)) })
+  const fonts = { latin: top(fontTally.latin), complex: top(fontTally.complex) }
+  const bytes = await buildDocx(parts, { title: o.title, pageWidth: first.width, pageHeight: first.height, margins, bodySize: Math.max(8, Math.min(14, body)), fonts })
   return { bytes, images: imageCount, tables: tableCount, text: hasText }
 }
 

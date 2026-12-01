@@ -89,7 +89,9 @@ test.describe('PDF to Word, Excel and PowerPoint', () => {
     const table = xml.slice(xml.indexOf('<w:tbl>'), xml.indexOf('</w:tbl>'))
     expect([...table.matchAll(/<w:tr>/g)]).toHaveLength(4)
     expect([...table.matchAll(/<w:t xml:space="preserve">([^<]*)</g)].map((m) => m[1])).toEqual(['Region', 'Q1', 'Q2', 'North', '1,200', '1,350', 'South', '980', '1,010', 'Total', '2,180', '2,360'])
-    expect(table).toContain('<w:jc w:val="right"/>')
+    // The table is rebuilt from its drawn borders: the header keeps its shading and bold type.
+    expect(table).toMatch(/<w:shd w:val="clear" w:color="auto" w:fill="[0-9A-F]{6}"\/>/)
+    expect(table.slice(0, table.indexOf('</w:tr>'))).toContain('<w:b/>')
     await expect(page.getByText(/2 pages · 1 picture\(s\) · 1 table/)).toBeVisible()
   })
 
@@ -100,6 +102,27 @@ test.describe('PDF to Word, Excel and PowerPoint', () => {
     const xml = await zipText(bytes, 'word/document.xml')
     expect(xml).toContain('<w:bidi/>')
     expect(xml).toContain('بلغت المبيعات 24,000 ريال في الربع الأول من عام 2026')
+  })
+
+  test('PDF to Word: a form drawn as coloured cells becomes one right-to-left table, Arabic intact', async ({ page }) => {
+    await page.goto('/pdf-to-word')
+    await upload(page, 'office/arabic-form.pdf')
+    const { bytes } = await runAndDownload(page)
+    const xml = await zipText(bytes, 'word/document.xml')
+    const tables = xml.match(/<w:tbl>[\s\S]*?<\/w:tbl>/g) ?? []
+    expect(tables).toHaveLength(1)
+    const tbl = tables[0]
+    expect(tbl).toContain('<w:bidiVisual/>')
+    expect(tbl.match(/<w:tr>/g)).toHaveLength(5)
+    expect(tbl).toContain('<w:vMerge w:val="restart"/>')
+    expect(tbl).toContain('<w:gridSpan w:val="2"/>')
+    expect(tbl).toMatch(/w:fill="[0-9A-F]{6}"/)
+    // Font names come through in the browser too (PDF.js opened for export).
+    expect(tbl).toContain('w:cs="IBM Plex Sans Arabic"')
+    const cells = [...tbl.matchAll(/<w:t xml:space="preserve">([^<]*)<\/w:t>/g)].map((m) => m[1])
+    for (const t of ['اسم البرنامج', 'المجال', 'الرياضة والصحة', 'جميع طلاب المدرسة', 'الاسم الثاني']) expect(cells).toContain(t)
+    expect(xml.replace(/<w:tbl>[\s\S]*?<\/w:tbl>/g, '')).toContain('Footer note')
+    await expect(page.getByText(/1 page · 0 picture\(s\) · 1 table/)).toBeVisible()
   })
 
   test('PDF to Excel: real numbers with formats, one sheet per page, right-to-left sheet', async ({ page }) => {
