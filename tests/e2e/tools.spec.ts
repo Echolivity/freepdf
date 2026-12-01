@@ -133,6 +133,18 @@ test.describe('Phase 1 tools (end-to-end in a real browser)', () => {
     await expect(list).toContainText(/transparent-compressed\.pdf[\s\S]*1 of 1 image re-encoded/)
   })
 
+  test('Compress PDF: black-and-white scans are stored as Group 4 at 150 dpi (Balanced)', async ({ page }) => {
+    await page.goto('/compress-pdf')
+    await upload(page, 'compress/scan-bw.pdf')
+    const { bytes } = await runAndDownload(page)
+    const src = new Uint8Array(fixtureBytes('compress/scan-bw.pdf'))
+    expect(bytes.length).toBeLessThan(src.length / 2)
+    const text = new TextDecoder('latin1').decode(bytes)
+    expect(text).toContain('/CCITTFaxDecode')
+    expect(meanDiff(await renderPage(src, 1, 1), await renderPage(new Uint8Array(bytes), 1, 1))).toBeLessThan(6)
+    await expect(page.getByTestId('file-note')).toContainText('1 of 1 image re-encoded')
+  })
+
   test('PDF to JPG: one JPEG per page at chosen DPI', async ({ page }) => {
     await page.goto('/pdf-to-jpg')
     await upload(page, 'text-8p.pdf')

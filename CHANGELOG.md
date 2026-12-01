@@ -13,6 +13,14 @@
 - **Added:** identical streams (the same photo or font embedded on every page) are stored once; all
   deflate-compressed streams are recompressed at the strongest setting when that saves 3% or more;
   XMP metadata is compressed (except in PDF/A files, which require it unfiltered).
+- **Added:** black-and-white (1-bit) scans are stored as CCITT Group 4, the fax standard every PDF
+  reader decodes (`src/lib/pdf/ccitt.ts`, plain TypeScript in the browser). Lossless keeps every pixel;
+  Light reduces scans above 300 dpi to 300; Balanced and Strong to 150 dpi (text breaks up below that).
+  Reduction keeps a pixel black when a third of the area it replaces was ink, so thin strokes survive.
+  Works for greyscale, palette and stencil-mask images, inverted ones (/Decode [1 0]) and PNG predictors.
+  Images already in Group 4 or JBIG2 are left as they are.
+- **Measured:** a 4.3 MB, 33-page 360 dpi scanned manual: 2.5 MB at Lossless (pixel-identical) and
+  833 KB at Balanced, about 2 seconds (iLovePDF: 825 KB).
 - **Measured:** a 1,017 KB InDesign book with JPEG 2000 photos went from 980 KB (before) to 322 KB
   (Balanced) and 292 KB (Strong), in the browser. Synthetic tests: photos drawn small 999 → 52 KB,
   transparent images 13.1 MB → 437 KB, a photo repeated on five pages 1,469 → 75 KB (Balanced).

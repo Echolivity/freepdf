@@ -1,5 +1,6 @@
 import {
   PDFArray,
+  PDFBool,
   PDFDict,
   PDFName,
   PDFNumber,
@@ -15,6 +16,7 @@ import { deflate } from 'pako'
 import { loadPdf, saveDoc, noProgress, type NamedBytes, type ProgressFn } from './core'
 import { removeUnreachable } from './structure'
 import { imagePlacements, type Placement } from './placements'
+import { downsampleBilevel, encodeG4 } from './ccitt'
 import { msg } from '../../i18n/core'
 export { removeUnreachable }
 
@@ -38,15 +40,22 @@ export interface ImageCodec {
   decodeJpx?(bytes: Uint8Array, comps?: 1 | 3): Promise<{ pixels: Uint8Array; width: number; height: number; comps: 1 | 3 } | null>
 }
 
-export const LEVELS: Record<CompressionLevel, { quality: number; maxDim: number; dpi: number; convertLossless: boolean; lossy: boolean }> = {
-  // Repacks the file (object streams, re-deflates streams, drops leftovers and duplicates). Pixels untouched.
-  lossless: { quality: 1, maxDim: Number.POSITIVE_INFINITY, dpi: Number.POSITIVE_INFINITY, convertLossless: false, lossy: false },
+/**
+ * `dpi` sizes photos; `bilevelDpi` sizes black-and-white scans (stored as CCITT Group 4, pixels exact
+ * when not resized). Black-and-white text breaks up below about 150 dpi, so Strong stops there.
+ */
+const STRONG_BILEVEL = 150
+
+export const LEVELS: Record<CompressionLevel, { quality: number; maxDim: number; dpi: number; bilevelDpi: number; convertLossless: boolean; lossy: boolean }> = {
+  // Repacks the file (object streams, re-deflates streams, drops leftovers and duplicates) and stores
+  // black-and-white scans as Group 4. Every pixel is kept.
+  lossless: { quality: 1, maxDim: Number.POSITIVE_INFINITY, dpi: Number.POSITIVE_INFINITY, bilevelDpi: Number.POSITIVE_INFINITY, convertLossless: false, lossy: false },
   // Lossless restructuring plus gentle re-encoding of photos (JPEG and JPEG 2000); never below
   // 300 dpi at the size they're drawn, nor below 3500 px.
-  light: { quality: 0.85, maxDim: 3500, dpi: 300, convertLossless: false, lossy: true },
+  light: { quality: 0.85, maxDim: 3500, dpi: 300, bilevelDpi: 300, convertLossless: false, lossy: true },
   // Photos sized to 150 dpi at the size they're drawn (sharp on screen and in ordinary printing).
-  balanced: { quality: 0.72, maxDim: 2200, dpi: 150, convertLossless: true, lossy: true },
-  strong: { quality: 0.55, maxDim: 1500, dpi: 100, convertLossless: true, lossy: true },
+  balanced: { quality: 0.72, maxDim: 2200, dpi: 150, bilevelDpi: 150, convertLossless: true, lossy: true },
+  strong: { quality: 0.55, maxDim: 1500, dpi: 100, bilevelDpi: STRONG_BILEVEL, convertLossless: true, lossy: true },
 }
 
 /** Why an image was left exactly as it was. */
@@ -106,7 +115,7 @@ export async function compressPdf(
   if (report.duplicatesMerged) report.objectsRemoved += removeUnreachable(ctx)
   // How large each image is drawn, to size it by resolution rather than pixel count alone.
   let placements = new Map<string, Placement>()
-  if (cfg.lossy) {
+  if (cfg.lossy || Number.isFinite(cfg.bilevelDpi)) {
     try { placements = imagePlacements(doc) } catch { /* unreadable content: fall back to pixel limits */ }
   }
   const pdfa = isPdfA(doc.catalog.lookup(N('Metadata')))
@@ -128,7 +137,9 @@ export async function compressPdf(
     if (dict.get(N('Subtype')) === N('Image')) {
       if (softMasks.has(ref.toString())) continue // part of another image
       report.images++
-      const outcome = !cfg.lossy ? 'losslessMode' : codec ? await recompressImage(ctx, ref, obj, codec, cfg, placements.get(ref.toString())) : 'encoding'
+      const placement = placements.get(ref.toString())
+      const bilevel = recompressBilevel(ctx, ref, obj, cfg, placement)
+      const outcome = bilevel ?? (!cfg.lossy ? 'losslessMode' : codec ? await recompressImage(ctx, ref, obj, codec, cfg, placement) : 'encoding')
       if (outcome === 'ok') report.recompressed++
       else report.skipped[outcome]++
     }
@@ -345,6 +356,91 @@ async function recompressImage(
   if (!comp.keepColorSpace) dict.set(N('ColorSpace'), N('DeviceRGB'))
   ctx.assign(ref, PDFRawStream.of(dict, encoded.bytes))
   return 'ok'
+}
+
+/**
+ * Black-and-white (1-bit, one component) images, typically scanned pages: stored as CCITT Group 4,
+ * which keeps every pixel, and reduced to the level's black-and-white resolution at the size they're
+ * drawn. Returns null for images that aren't 1-bit, so the caller handles them as usual.
+ */
+function recompressBilevel(ctx: PDFContext, ref: PDFRef, stream: PDFRawStream, cfg: (typeof LEVELS)[CompressionLevel], placement?: Placement): 'ok' | SkipReason | null {
+  const dict = stream.dict
+  const mask = dict.lookup(N('ImageMask'))
+  const isMask = mask instanceof PDFBool && mask.asBoolean()
+  if (!isMask && num(dict, 'BitsPerComponent') !== 1) return null
+  // One component per pixel; for resizing we also need to know which sample value is the ink.
+  let ink: 0 | 1 | null = null
+  const decode = dict.lookup(N('Decode'))
+  const flipped = decode instanceof PDFArray && decode.size() === 2 && (decode.lookup(0) as PDFNumber | undefined)?.asNumber?.() === 1
+  if (decode && !(decode instanceof PDFArray && decode.size() === 2)) return 'encoding'
+  if (isMask) ink = flipped ? 1 : 0 // samples of 0 paint, unless /Decode [1 0]
+  else {
+    const cs = dict.lookup(N('ColorSpace'))
+    const csName = cs instanceof PDFName ? cs.decodeText() : cs instanceof PDFArray && cs.lookup(0) instanceof PDFName ? (cs.lookup(0) as PDFName).decodeText() : null
+    if (csName === 'DeviceGray' || csName === 'CalGray') ink = flipped ? 1 : 0
+    else if (csName === 'ICCBased') {
+      const icc = cs instanceof PDFArray ? ctx.lookup(cs.get(1)) : undefined
+      if (!(icc instanceof PDFStream) || num(icc.dict, 'N') !== 1) return null
+      ink = flipped ? 1 : 0
+    } else if (csName === 'Indexed' || csName === 'Separation') ink = null // exact re-encoding only
+    else return null // a 1-bit image with several components: not black-and-white
+  }
+  const filters = filterNames(dict)
+  if (!filters) return 'encoding'
+  if (filters.length === 1 && (filters[0] === 'CCITTFaxDecode' || filters[0] === 'JBIG2Decode')) return 'noGain' // already a black-and-white codec
+  if (!filters.every((f) => TRANSPORT_FILTERS.has(f))) return 'encoding'
+  if (stream.contents.length < MIN_IMAGE_BYTES) return 'small'
+  const width = num(dict, 'Width')
+  const height = num(dict, 'Height')
+  if (!width || !height || width * height > 400_000_000) return 'encoding'
+
+  let data: Uint8Array | null
+  try {
+    data = decodeBilevel(stream, filters, width, height)
+  } catch {
+    return 'decodeFailed'
+  }
+  if (!data) return 'encoding'
+
+  let w = width
+  let h = height
+  if (ink !== null && placement && Number.isFinite(cfg.bilevelDpi) && placement.w > 0 && placement.h > 0) {
+    const k = Math.max((placement.w / 72) * cfg.bilevelDpi / width, (placement.h / 72) * cfg.bilevelDpi / height)
+    if (k < 0.8) {
+      w = Math.max(16, Math.round(width * k))
+      h = Math.max(16, Math.round(height * k))
+      data = downsampleBilevel(data, width, height, w, h, ink)
+    }
+  }
+  const g4 = encodeG4(data, w, h)
+  if (g4.length >= stream.contents.length * MIN_GAIN) return 'noGain'
+  dict.set(N('Filter'), N('CCITTFaxDecode'))
+  dict.set(N('DecodeParms'), ctx.obj({ K: -1, Columns: w, Rows: h }))
+  dict.set(N('Width'), PDFNumber.of(w))
+  dict.set(N('Height'), PDFNumber.of(h))
+  ctx.assign(ref, PDFRawStream.of(dict, g4))
+  return 'ok'
+}
+
+/** Packed 1-bit rows (each padded to a byte) from a transport-filtered stream, undoing PNG predictors. */
+function decodeBilevel(stream: PDFRawStream, filters: string[], width: number, height: number): Uint8Array | null {
+  const rowBytes = (width + 7) >> 3
+  const rawParms = stream.dict.lookup(N('DecodeParms'))
+  let parms: PDFObject | undefined = rawParms
+  if (rawParms instanceof PDFArray) {
+    const idx = filters.findIndex((f) => f === 'FlateDecode' || f === 'LZWDecode')
+    parms = idx >= 0 ? rawParms.lookup(idx) : undefined
+    if (parms === PDFNull) parms = undefined
+  }
+  let predictor = 1
+  if (parms instanceof PDFDict) {
+    predictor = num(parms, 'Predictor') ?? 1
+    if (predictor >= 10 && ((num(parms, 'Colors') ?? 1) !== 1 || (num(parms, 'BitsPerComponent') ?? 8) !== 1 || (num(parms, 'Columns') ?? 1) !== width)) return null
+  } else if (parms) return null
+  if (predictor !== 1 && predictor < 10) return null
+  const decoded = filters.length ? decodePDFRawStream(stream).decode() : stream.contents
+  if (predictor === 1) return decoded.length >= rowBytes * height ? decoded.subarray(0, rowBytes * height) : null
+  return undoPngPredictor(decoded, rowBytes, height, 1)
 }
 
 /** Encodings that wrap a JPEG without changing it (e.g. ReportLab's [/ASCII85Decode /DCTDecode]). */

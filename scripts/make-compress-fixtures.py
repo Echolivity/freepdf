@@ -84,3 +84,36 @@ b = io.BytesIO()
 photo(900, 600, 11).save(b, 'JPEG2000', irreversible=False, no_jp2=True)
 open(os.path.join(OUT, 'photo.j2k'), 'wb').write(b.getvalue())
 print('photo.j2k', len(b.getvalue()))
+
+# 6. A black-and-white (1-bit) scanned page at 300 dpi, Flate-compressed, as scanner software writes
+#    it: typed text with a little speckle. Compression stores it as CCITT Group 4 (pixel-exact at
+#    Lossless, 150 dpi at Balanced).
+import random, zlib
+from PIL import ImageDraw, ImageFont
+import pikepdf
+W, H = 2480, 3508
+bw = Image.new('L', (W, H), 255)
+d = ImageDraw.Draw(bw)
+font = ImageFont.load_default(size=38)
+rng = random.Random(6)
+words = 'the delay unit uses sound travelling through air to time each channel and the output level is set at the front panel'.split()
+y = 260
+while y < H - 300:
+    line = ' '.join(rng.choice(words) for _ in range(12))
+    d.text((220, y), line, fill=0, font=font)
+    y += 64 if rng.random() > 0.1 else 130
+for _ in range(3000):
+    x, yy = rng.randrange(W), rng.randrange(H)
+    d.point((x, yy), fill=0)
+bw = bw.point(lambda v: 255 if v > 128 else 0).convert('1')
+pdf = pikepdf.new()
+img = pikepdf.Stream(pdf, zlib.compress(bw.tobytes(), 6))
+img.Type, img.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+img.Width, img.Height, img.BitsPerComponent = W, H, 1
+img.ColorSpace, img.Filter = pikepdf.Name.DeviceGray, pikepdf.Name.FlateDecode
+page = pikepdf.Dictionary(Type=pikepdf.Name.Page, MediaBox=[0, 0, 595.28, 841.89],
+                          Resources=pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im0=img)),
+                          Contents=pikepdf.Stream(pdf, b'q 595.28 0 0 841.89 0 0 cm /Im0 Do Q'))
+pdf.pages.append(pikepdf.Page(page))
+pdf.save(os.path.join(OUT, 'scan-bw.pdf'))
+print('scan-bw.pdf', os.path.getsize(os.path.join(OUT, 'scan-bw.pdf')))
