@@ -35,6 +35,8 @@ export const en = {
   'home.h1a': 'Private PDF tools.',
   'home.h1b': 'Your files stay on your device.',
   'home.sub': 'Merge, split, compress and convert PDFs right in your browser — nothing is uploaded. Completely free: no sign-up, no subscription, no daily quotas, no watermarks, no ads.',
+  'home.browseTools': 'Browse all {count} tools',
+  'home.privacyCta': 'How privacy works',
   'home.searchLabel': 'Search tools',
   'home.searchPlaceholder': 'Search tools — try “combine” or “jpg”',
   'home.recent': 'Recently used',
