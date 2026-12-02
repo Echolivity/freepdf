@@ -149,6 +149,23 @@ export function Home() {
                 className="h-16 w-full rounded-2xl border border-line-strong bg-surface pe-4 ps-[4.25rem] text-[17px] shadow-lift transition-shadow placeholder:text-muted/80 focus:border-accent focus:outline-none focus:ring-4 focus:ring-accent/15"
               />
             </div>
+
+            <div className="mt-4 flex flex-wrap items-center gap-3">
+              <a
+                href="#tools-catalog"
+                className="inline-flex min-h-12 items-center justify-center gap-2 rounded-xl bg-accent px-5 text-[15px] font-semibold text-on-accent shadow-glow transition-colors hover:bg-accent-hover"
+              >
+                {t('home.browseTools', { count: TOOLS.length })}
+                <Icon name="arrowLeft" size={17} className="-scale-x-100 rtl:scale-x-100" />
+              </a>
+              <Link
+                to="/privacy"
+                className="inline-flex min-h-12 items-center justify-center gap-2 rounded-xl px-4 text-[15px] font-semibold text-ink transition-colors hover:bg-surface"
+              >
+                <Icon name="shield" size={17} className="text-ok" />
+                {t('home.privacyCta')}
+              </Link>
+            </div>
           </div>
           <div className="hidden lg:flex lg:justify-end">
             <HeroArt />
@@ -156,7 +173,7 @@ export function Home() {
         </div>
       </section>
 
-      <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6 sm:py-14">
+      <div id="tools-catalog" className="mx-auto max-w-6xl scroll-mt-24 px-4 py-10 sm:px-6 sm:py-14">
         {!searching && recent.length > 0 && (
           <section aria-labelledby="recent-h" className="mb-12">
             <div className="mb-4 flex items-center gap-3">
