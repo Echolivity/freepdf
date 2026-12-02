@@ -64,5 +64,10 @@
   "license": "MIT",
   "engines": {
     "node": ">=22.13"
+  },
+  "overrides": {
+    "miniflare": {
+      "ws": "^8.23.1"
+    }
   }
 }
